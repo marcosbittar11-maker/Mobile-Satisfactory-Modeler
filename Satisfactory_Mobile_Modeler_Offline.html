@@ -1551,7 +1551,18 @@ function safeName(s){return String(s||'factory').normalize('NFD').replace(/[\u03
 async function offerFile(blob,filename){let file=new File([blob],filename,{type:blob.type||'application/octet-stream'});
  if(navigator.canShare&&navigator.canShare({files:[file]})&&navigator.share){try{await navigator.share({files:[file],title:filename});return}catch(e){if(e?.name==='AbortError')return}}
  let url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),4000);}
-function exportJSON(){let data={format:'factory-flow-mobile',version:1,app:APP_VERSION,catalog:{recipes:recs.length,items:items.length},exported:new Date().toISOString(),project:clone(project)};offerFile(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),safeName(project.name)+'.factory.json');toast('Backup JSON preparado');}
+function exportJSON(){
+ const data={format:'factory-flow-mobile',version:1,app:APP_VERSION,catalog:{recipes:recs.length,items:items.length},exported:new Date().toISOString(),project:clone(project)};
+ data.calculated=exportCalculated(data);
+ let text=JSON.stringify(data,null,2);
+ const fits=text=>text.length<=8*1024*1024&&new Blob([text]).size<=8*1024*1024;
+ if(!fits(text))text=JSON.stringify(data);
+ const legacy=!fits(text);
+ if(legacy){delete data.calculated;text=JSON.stringify(data);}
+ offerFile(new Blob([text],{type:'application/json'}),safeName(data.project.name)+'.factory.json');
+ toast(legacy?'Backup preparado sem resultados: extensão acima do limite de 8 MB.':
+  data.calculated.status==='complete'?'Backup JSON preparado':'Backup JSON preparado com pendências no cálculo.',legacy||data.calculated?.status!=='complete');
+}
 function importAny(){closeSheet();$('importFile').value='';$('importFile').click()}
 // Toque longo / clique direito em um nó abre direto o editor (antes havia uma sheet que só repetia Editar/Duplicar/Excluir).
 // v0.4.25: menu de contexto junto do cursor (clique direito no desktop, toque longo no celular).
@@ -1935,7 +1946,7 @@ function setupEvents(){const vp=$('viewport');if(!$('ffSelectionRect')){const re
  if(window.visualViewport){visualViewport.addEventListener('resize',syncVisibleViewport);visualViewport.addEventListener('scroll',syncVisibleViewport)}document.addEventListener('keydown',e=>{if(!$('overlay').classList.contains('hidden')){if(e.key==='Escape')closeSheet();return}let typing=['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName);if(typing)return;const mod=e.ctrlKey||e.metaKey,k=e.key.toLowerCase();if(mod&&k==='z'){e.preventDefault();return e.shiftKey?redo():undo()}if(mod&&k==='y'){e.preventDefault();return redo()}if(mod&&k==='s'){e.preventDefault();return exportJSON()}if(mod&&k==='c'){e.preventDefault();return copySelection()}if(mod&&k==='v'){e.preventDefault();return pasteSelection()}if(mod&&k==='a'){e.preventDefault();selected=new Set(boardNodes().map(n=>n.id));return render()}if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();return deleteSelected()}if(e.key==='Escape'){pending=null;selected.clear();render()}});
 }
 /* ================= v0.4 · núcleo ================= */
-const APP_VERSION='0.4.26';
+const APP_VERSION='0.4.27';
 $('appVersionBadge').textContent='v'+APP_VERSION;
 const NODE_W=246,Z_MIN=0.01,Z_MAX=4;
 const BELT_CAPS=[60,120,270,480,780,1200],PIPE_CAPS=[300,600];
@@ -2631,6 +2642,154 @@ function recomputeCore(t0,mode){
  calculated={pid:project.id,nodes:Object.fromEntries(S),edgeFlows,edgePreviewFlows,edgeWants,edgeWarn,alertsAll:alerts,cyclic,converged:sizingConverged&&flowConverged,iterations:{sizing:it,flow:fit},ms:performance.now()-t0,stats,stale:false,inferredTargets:Object.fromEntries(inferred)};
 }
 
+/* ---------- contrato de exportação dos resultados ---------- */
+function exportCalculated(document){
+ const result={schema:1,projectId:document.project.id,calculatedAt:null,converged:null,status:'complete',
+  nodes:[],connections:[],sources:[],products:[],balances:[],power:null,issues:[]};
+ const issue=(severity,code,scope={})=>result.issues.push({severity,code,...scope});
+ const finish=()=>{
+  const numbers=(value,field)=>{
+   if(typeof value==='number'&&!Number.isFinite(value)){
+    issue('inconsistent','non-finite-result',{field});return null;
+   }
+   if(Array.isArray(value))return value.map((entry,i)=>numbers(entry,field+'.'+i));
+   if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(
+    ([key,entry])=>[key,numbers(entry,field+'.'+key)]));
+   return value;
+  };
+  for(const key of ['nodes','connections','sources','products','balances','power'])result[key]=numbers(result[key],key);
+  const severities=new Set(result.issues.map(entry=>entry.severity));
+  result.status=severities.has('inconsistent')?'inconsistent':severities.has('incomplete')?'incomplete':'complete';
+  return result;
+ };
+ if(project.settings.calc==='none'){issue('incomplete','calculation-disabled');return finish();}
+ try{
+  recompute(true);
+  const c=calculated;
+  if(c?.pid!==document.project.id||c.stale){issue('inconsistent','calculation-unavailable');return finish();}
+  result.calculatedAt=new Date().toISOString();
+  result.converged=c.converged;
+  if(!c.converged)issue('inconsistent','non-convergent');
+  const graph=buildCalcGraph(),graphEdges=new Set(graph.edges.map(e=>e.id));
+  const nodesById=new Map(project.nodes.map(n=>[n.id,n]));
+  const itemKey=item=>items[item]?.key??null;
+  const difference=(a,b)=>a!=null&&b!=null&&a-b>Math.max(1e-4,Math.abs(a)*1e-6)?a-b:0;
+  if(!project.nodes.some(n=>['recipe','source','output','storage','depot','sink'].includes(n.type)))issue('incomplete','empty-project');
+  for(const [kind,entries] of [['node',project.nodes],['edge',project.edges]]){
+   if(new Set(entries.map(entry=>entry.id)).size!==entries.length)issue('inconsistent','duplicate-id',{kind});
+  }
+  const balance=(kind,nodeId,port,item,perMin)=>{if(perMin>0)result.balances.push({kind,nodeId,port,item,perMin});};
+  const product=(n,port,item,actualPerMin,targetPerMin,kind)=>{
+   if(item==null){issue('incomplete','unassigned-product',{nodeId:n.id,port});return;}
+   const deficitPerMin=difference(targetPerMin,actualPerMin);
+   if(deficitPerMin)issue('incomplete','product-shortfall',{nodeId:n.id,port});
+   balance('product-deficit',n.id,port,item,deficitPerMin);
+   result.products.push({nodeId:n.id,port,item,kind,actualPerMin,targetPerMin,deficitPerMin});
+  };
+  for(const n of project.nodes){
+   const s=c.nodes[n.id],p=calcPorts(n),incoming=graph.inP.get(n.id),outgoing=graph.outP.get(n.id);
+   if(!s){issue('inconsistent','missing-node-result',{nodeId:n.id});continue;}
+   if(n.type==='recipe'&&!recOf(n))issue('incomplete','unknown-recipe',{nodeId:n.id});
+   const inputs=p.ins.map((item,port)=>{
+    const actualPerMin=s.actualIns[port]??null,neededPerMin=s.neededIns[port]??null;
+    if(actualPerMin===null)issue('inconsistent','missing-port-result',{nodeId:n.id,port,direction:'in'});
+    if(incoming){
+     const received=(incoming[port]??[]).reduce((sum,e)=>sum+c.edgeFlows[e.id],0);
+     if(difference(received,actualPerMin)||difference(actualPerMin,received))
+      issue('inconsistent','input-flow-mismatch',{nodeId:n.id,port});
+    }
+    const deficit=difference(neededPerMin,actualPerMin);
+    balance('input-deficit',n.id,port,itemKey(item),deficit);
+    if(deficit&&n.type==='recipe')issue('incomplete','input-shortfall',{nodeId:n.id,port});
+    return{port,item:itemKey(item),actualPerMin,neededPerMin};
+   });
+   const outputs=p.outs.map((item,port)=>{
+    const actualPerMin=s.actualOuts[port]??null,requestedPerMin=s.requestedOuts[port]??null;
+    const plannedPerMin=s.plannedOuts?.[port]??null;
+    if(actualPerMin===null)issue('inconsistent','missing-port-result',{nodeId:n.id,port,direction:'out'});
+    const links=outgoing?.[port]??[];
+    const routedPerMin=isContainer(n)?null:links.reduce((sum,e)=>sum+c.edgeFlows[e.id],0);
+    if(difference(routedPerMin,actualPerMin))issue('inconsistent','output-flow-mismatch',{nodeId:n.id,port});
+    if(n.type==='recipe'&&port===0&&!links.length){
+     product(n,port,itemKey(item),actualPerMin,requestedPerMin,'terminal-recipe');
+    }else if(n.type==='recipe'){
+     balance('unrouted-output',n.id,port,itemKey(item),difference(actualPerMin,routedPerMin));
+     balance('unrealized-output',n.id,port,itemKey(item),difference(plannedPerMin,actualPerMin));
+    }
+    return{port,item:itemKey(item),actualPerMin,requestedPerMin,plannedPerMin,routedPerMin};
+   });
+   const clocks=[];
+   if(s.built>0&&n.type==='recipe'){
+    if(s.built>1)clocks.push({count:s.built-1,percent:rr(n).clock*100});
+    clocks.push({count:1,percent:s.lastClock});
+   }else if(s.built>0&&n.type==='source'){
+    clocks.push({count:s.built,percent:isAutoWater(n)?100:n.clock||100});
+   }
+   result.nodes.push({nodeId:n.id,type:n.type,inputs,outputs,consumptionMW:s.power,generationMW:s.gen,
+    machines:n.type==='recipe'||n.type==='source'?{count:s.built,equivalent:s.machines,requiredEquivalent:s.wanted,
+     clocks,utilization:n.type==='recipe'?s.util:null,shards:s.shards,somersloops:s.sloops}:null});
+   if(isFixed(n.target)&&n.type==='recipe'){
+    if(recOf(n)?.gen){
+     const deficitMW=difference(n.target,s.gen);
+     if(deficitMW)issue('incomplete','generation-target-shortfall',{nodeId:n.id,deficitMW});
+    }else if(outgoing?.[0]?.length){
+     const deficitPerMin=difference(n.target,outputs[0]?.actualPerMin);
+     balance('node-target-deficit',n.id,0,outputs[0]?.item,deficitPerMin);
+     if(deficitPerMin)issue('incomplete','node-target-shortfall',{nodeId:n.id,port:0});
+    }
+   }
+   if(n.type==='source'){
+    const actualPerMin=outputs[0].actualPerMin,capacityPerMin=isAutoSource(n)?null:sourceCap(n);
+    const unusedCapacityPerMin=capacityPerMin===null?null:difference(capacityPerMin,actualPerMin);
+    const item=itemKey(n.item);
+    balance('unused-source-capacity',n.id,0,item,unusedCapacityPerMin);
+    result.sources.push({nodeId:n.id,item,mode:n.sourceMode,actualPerMin,requestedPerMin:outputs[0].requestedPerMin,
+     capacityPerMin,referencePerMin:isManualSource(n)?null:sourceReference(n),unusedCapacityPerMin});
+   }
+   if(n.type==='output'||(['storage','depot'].includes(n.type)&&!graph.out.get(n.id)?.length)){
+    const input=inputs[0];
+    if(input.item!=null||isFixed(n.target)||graph.inc.get(n.id)?.length)
+     product(n,0,input.item,input.actualPerMin,isFixed(n.target)?n.target:input.neededPerMin,n.type);
+   }
+  }
+  for(const e of project.edges){
+   const from=nodesById.get(e.from),to=nodesById.get(e.to);
+   const a=from&&ports(from).outs[e.fi],b=to&&ports(to).ins[e.ti];
+   if(!graphEdges.has(e.id)||!itemKey(a)||a!==b||from.board!==e.board||to.board!==e.board){
+    issue('inconsistent','invalid-connection',{edgeId:e.id});continue;
+   }
+   const actualPerMin=c.edgeFlows[e.id],demandPerMin=c.edgeWants[e.id],previewPerMin=c.edgePreviewFlows[e.id];
+   if([actualPerMin,demandPerMin,previewPerMin].some(value=>!Number.isFinite(value)||value<0))
+    issue('inconsistent','invalid-flow',{edgeId:e.id});
+   const fluid=edgeIsFluid(e),caps=tierCaps(e),maxAllowedCapacityPerMin=maxAllowedCap(fluid);
+   const required=amount=>{
+    const tier=Number.isFinite(amount)&&amount>0?minTierFor(amount,fluid):null;
+    return tier===null?null:{tier,capacityPerMin:caps[tier-1]};
+   };
+   const tier=e.tier==null?null:Number(e.tier);
+   if(tier!==null&&(!Number.isInteger(tier)||tier<1||tier>caps.length))
+    issue('inconsistent','invalid-transport-tier',{edgeId:e.id});
+   const selected=tier!==null&&caps[tier-1]!=null?{tier,capacityPerMin:caps[tier-1]}:null;
+   if(c.edgeWarn[e.id]||selected?.capacityPerMin>maxAllowedCapacityPerMin)
+    issue('incomplete','transport-limit',{edgeId:e.id});
+   result.connections.push({edgeId:e.id,item:itemKey(a),actualPerMin:actualPerMin??null,demandPerMin:demandPerMin??null,
+    deficitPerMin:difference(demandPerMin,actualPerMin),
+    previewPerMin:previewPerMin??null,transport:{medium:fluid?'pipe':'belt',selected,maxAllowedCapacityPerMin,
+     requiredForFlow:required(actualPerMin),requiredForDemand:required(demandPerMin)}});
+  }
+  for(const a of c.alertsAll??[])issue(a.sev==='problem'?'incomplete':'warning','modeler-alert',
+   {nodeId:a.nid??null,boardId:a.board??null,title:a.title,material:a.material,detail:a.detail});
+  result.power={consumptionMW:c.stats.projectPower,generationMW:c.stats.projectGen,
+   netMW:c.stats.projectGen-c.stats.projectPower};
+  if(!result.products.length&&!(c.stats.projectGen>0)&&
+     !result.nodes.some(n=>n.type==='sink'&&n.inputs.some(p=>p.actualPerMin>0)))
+   issue('incomplete','no-terminal-result');
+ }catch(error){
+  issue('inconsistent','calculation-error',{detail:String(error.message??error)});
+ }
+ return finish();
+}
+
 /* ================= v0.4 · projeto, migração e segurança ================= */
 const DEFAULT_SETTINGS={snap:false,grid:32,calc:'auto',decimals:3,showLabels:true,maxBelt:6,maxPipe:2,recipeCostMul:1,powerMul:1};
 function emptyProject(name=langIsEnglish()?'New factory':'Nova fábrica'){return{id:id(),schema:5,name,created:Date.now(),boards:[{id:'root',name:'Plano principal',parent:null}],current:'root',nodes:[],edges:[],cameras:{root:{x:60,y:95,z:0.9}},settings:{...DEFAULT_SETTINGS}}}
@@ -3180,6 +3339,8 @@ const uiOriginalTexts=new WeakMap();
 const uiOriginalAttributes=new WeakMap();
 // Full UI phrases and template clauses take precedence over legacy word substitutions.
 Object.assign(UI_EN,{
+ 'Backup preparado sem resultados: extensão acima do limite de 8 MB.':'Backup ready without results: the extension exceeds the 8 MB limit.',
+ 'Backup JSON preparado com pendências no cálculo.':'JSON backup ready with calculation issues.',
  'Monte a sua fábrica':'Build your factory',
  'Comece do zero: toque em':'Start from scratch: tap',
  'para uma receita. Depois, arraste a':'to add a recipe. Then drag the',
